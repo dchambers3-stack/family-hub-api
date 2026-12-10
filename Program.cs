@@ -154,11 +154,19 @@ app.MapPut("/api/meals/{date}", async (DateOnly date, MealBody body, AppDbContex
 });
 
 // ---------- Events ----------
-app.MapGet("/api/events", (AppDbContext db) =>
+app.MapGet("/api/events", async (AppDbContext db) =>
 {
     var today = Today();
-    return db.Events.Where(e => e.EventDate >= today).OrderBy(e => e.EventDate)
-        .Select(e => new { e.Id, e.Title, e.EventDate, e.Icon }).ToListAsync();
+    var events = await db.Events
+        .Where(e => e.EventDate >= today)
+        .OrderBy(e => e.EventDate)
+        .ToListAsync();
+
+    return events.Select(e => new
+    {
+        e.Id, e.Title, e.EventDate, e.Icon,
+        DaysFromNow = e.EventDate.DayNumber - today.DayNumber
+    });
 });
 
 app.MapPost("/api/events", async (NewEvent body, AppDbContext db) =>
