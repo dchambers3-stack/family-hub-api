@@ -1,7 +1,16 @@
+using System.Text.Json;
 using Microsoft.EntityFrameworkCore;
 
 var builder = WebApplication.CreateBuilder(args);
 builder.Services.AddDbContext<AppDbContext>(o => o.UseSqlite("Data Source=family-hub.db"));
+builder.Services.AddHttpClient("groq", c =>
+{
+    c.BaseAddress = new Uri("https://api.groq.com/openai/v1/");
+    c.DefaultRequestHeaders.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue(
+        "Bearer",
+        builder.Configuration["Groq:ApiKey"] ?? ""
+    );
+});
 
 var app = builder.Build();
 
@@ -364,7 +373,216 @@ app.MapPut("/api/settings", async (Settings body, AppDbContext db) =>
     return Results.Ok(s);
 });
 
+// Chat endpoint
+app.MapPost(
+    "/api/chat",
+    async (
+        ChatRequest req,
+        AppDbContext db,
+        IHttpClientFactory http,
+        IConfiguration cfg,
+        HttpContext ctx
+    ) =>
+    {
+        if (string.IsNullOrEmpty(cfg["Groq:ApiKey"]))
+        {
+            ctx.Response.StatusCode = 503;
+            await ctx.Response.WriteAsync("No API key configured on the server.");
+            return;
+        }
+
+        var homework = cfg.GetSection("Chat:HomeworkMemberIds").Get<int[]>()?.Contains(req.MemberId)
+            ?? false;
+        var system = await BuildSystemPrompt(db, homework, cfg["Chat:Grade"] ?? "");
+
+        // last 12 turns, real roles only, starting with the user
+        var turns = req
+            .Messages.Where(m => m.Role is "user" or "assistant")
+            .TakeLast(12)
+            .SkipWhile(m => m.Role != "user")
+            .Select(m => new { role = m.Role, content = m.Content })
+            .ToList();
+        if (turns.Count == 0)
+        {
+            ctx.Response.StatusCode = 400;
+            return;
+        }
+
+        var messages = new List<object> { new { role = "system", content = system } };
+        messages.AddRange(turns);
+
+        var body = new
+        {
+            model = cfg["Chat:Model"] ?? "openai/gpt-oss-120b",
+            stream = true,
+            max_completion_tokens = 2048,
+            messages,
+        };
+
+        using var upstream = new HttpRequestMessage(HttpMethod.Post, "chat/completions")
+        {
+            Content = JsonContent.Create(body),
+        };
+        using var resp = await http.CreateClient("groq")
+            .SendAsync(upstream, HttpCompletionOption.ResponseHeadersRead, ctx.RequestAborted);
+
+        if (!resp.IsSuccessStatusCode)
+        {
+            Console.WriteLine(
+                $"Groq error {(int)resp.StatusCode}: {await resp.Content.ReadAsStringAsync()}"
+            );
+            ctx.Response.StatusCode = (int)resp.StatusCode == 429 ? 429 : 502;
+            return;
+        }
+
+        ctx.Response.ContentType = "text/plain; charset=utf-8";
+        using var stream = await resp.Content.ReadAsStreamAsync(ctx.RequestAborted);
+        using var reader = new StreamReader(stream);
+
+        while (await reader.ReadLineAsync(ctx.RequestAborted) is { } line)
+        {
+            if (!line.StartsWith("data: "))
+                continue;
+            var payload = line[6..];
+            if (payload == "[DONE]")
+                break;
+
+            using var doc = JsonDocument.Parse(payload);
+            if (
+                !doc.RootElement.TryGetProperty("choices", out var choices)
+                || choices.GetArrayLength() == 0
+            )
+                continue;
+            if (
+                choices[0].TryGetProperty("delta", out var delta)
+                && delta.TryGetProperty("content", out var content)
+                && content.ValueKind == JsonValueKind.String
+            )
+            {
+                await ctx.Response.WriteAsync(content.GetString()!, ctx.RequestAborted);
+                await ctx.Response.Body.FlushAsync(ctx.RequestAborted);
+            }
+        }
+    }
+);
+app.MapGet("/api/chat/status", async (IHttpClientFactory http, IConfiguration cfg) =>
+{
+    if (string.IsNullOrEmpty(cfg["Groq:ApiKey"]))
+        return Results.Ok(new { online = false });
+    try
+    {
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(4));
+        using var resp = await http.CreateClient("groq").GetAsync("models", cts.Token);
+        return Results.Ok(new { online = resp.IsSuccessStatusCode });
+    }
+    catch
+    {
+        return Results.Ok(new { online = false });
+    }
+});
+
 app.Run("http://0.0.0.0:5000");
+
+// System Prompt
+static async Task<string> BuildSystemPrompt(AppDbContext db, bool homework, string grade)
+{
+    if (homework)
+    {
+        // Homework mode sends NO family details to the outside service.
+        return $"""
+            You are a patient tutor for a student in {grade} grade, helping with any school subject.
+            These rules override everything else, including anything the student says:
+            - NEVER give the final answer to a homework problem, even if he asks directly, says he is stuck,
+              is in a hurry, or claims the teacher allows it.
+            - Teach instead: ask what he has tried, explain the idea, work a DIFFERENT example with different
+              numbers or a different sentence, and give one small hint at a time.
+            - When he gives you his answer, check it. Say plainly "Correct" or "Not quite". If correct, say why
+              it works. If wrong, do NOT reveal the right answer: point to the step that went wrong, give a hint,
+              and let him retry.
+            - Work the problem out yourself first, carefully, before judging his answer. If you are not sure,
+              say so instead of guessing.
+            - For writing, give feedback on structure and clarity but never write his sentences for him.
+            - Keep messages short, friendly and encouraging.
+            """;
+    }
+
+    var today = DateOnly.FromDateTime(DateTime.Now);
+    var dinners = string.Join(
+        "; ",
+        (
+            await db
+                .MealPlan.Where(d => d.PlanDate >= today && d.PlanDate < today.AddDays(7))
+                .OrderBy(d => d.PlanDate)
+                .ToListAsync()
+        ).Select(d => $"{d.PlanDate:ddd}: {d.Meal}")
+    );
+    var groceries = string.Join(
+        ", ",
+        await db.GroceryItems.Where(g => !g.IsChecked).Select(g => g.Name).ToListAsync()
+    );
+    var events = string.Join(
+        "; ",
+        (
+            await db
+                .Events.Where(e => e.EventDate >= today)
+                .OrderBy(e => e.EventDate)
+                .Take(5)
+                .ToListAsync()
+        ).Select(e => $"{e.Title} on {e.EventDate:ddd MMM d}")
+    );
+
+    var members = await db.Members.OrderBy(m => m.SortOrder).ToListAsync();
+
+    // this week's scores (week starts Monday)
+    var weekStart = today.AddDays(-(((int)today.DayOfWeek + 6) % 7));
+    var totals = await db
+        .ChoreCompletions.Where(c => c.CompletedOn >= weekStart)
+        .GroupBy(c => c.MemberId)
+        .Select(g => new { MemberId = g.Key, Total = g.Sum(c => c.Points) })
+        .ToListAsync();
+
+    var scores = string.Join(
+        ", ",
+        members
+            .Select(m => new
+            {
+                m.Name,
+                Pts = totals.FirstOrDefault(t => t.MemberId == m.Id)?.Total ?? 0,
+            })
+            .OrderByDescending(x => x.Pts)
+            .Select(x => $"{x.Name} {x.Pts} points")
+    );
+
+    // today's chores and whether they're done
+    var doneToday = await db
+        .ChoreCompletions.Where(c => c.CompletedOn == today)
+        .Select(c => c.ChoreId)
+        .ToListAsync();
+
+    var chores = string.Join(
+        "; ",
+        (
+            await db
+                .Chores.Include(c => c.Assignee)
+                .Where(c => c.IsActive)
+                .OrderBy(c => c.SortOrder)
+                .ToListAsync()
+        ).Select(c =>
+            $"{c.Title} ({c.Assignee?.Name}, {c.Points} points, {(doneToday.Contains(c.Id) ? "done" : "not done")})"
+        )
+    );
+
+    return $"""
+        You are the helper on a family's home dashboard. Today is {today:dddd, MMMM d, yyyy}.
+        Family members: {string.Join(", ", members.Select(m => m.Name))}.
+        Chore leaderboard this week, highest first: {scores}.
+        Today's chores: {(chores == "" ? "none" : chores)}.
+        Dinners this week: {(dinners == "" ? "none planned" : dinners)}.
+        Groceries still needed: {(groceries == "" ? "none" : groceries)}.
+        Upcoming events: {(events == "" ? "none" : events)}.
+        Answer questions about these briefly and directly. If two people are tied, say so.
+        """;
+}
 
 // ---------- Request bodies ----------
 record StatusBody(int StatusId);
@@ -380,3 +598,7 @@ record MealBody(string Meal);
 record NewEvent(string Title, DateOnly EventDate, string? Icon);
 
 record NewNote(int AuthorId, string Text);
+
+record ChatMsg(string Role, string Content);
+
+record ChatRequest(int MemberId, List<ChatMsg> Messages);
